@@ -4,7 +4,7 @@
 # Script Name : Falcon.sh
 # Creator     : Kaustubh Thakre
 # Created     : 2025-06-10
-# Last Update : 2025-06-22
+# Last Update : 2025-12-27
 #
 # Description :
 #   This shell script is executed via a Google Cloud Run container as part of a file-validation workflow.
@@ -105,32 +105,45 @@ HAS_HEADER=${HAS_HEADER:-N}
 HAS_TRAILER=${HAS_TRAILER:-N}
 HAS_COLNAMES=${HAS_COLNAMES:-N}
 
-# Determine start line and end offset for TRIM
-TD_SKIP=0
-BQ_SKIP=0
-[[ "$HAS_HEADER" == "Y" ]] && ((TD_SKIP++)) && ((BQ_SKIP++))
-[[ "$HAS_COLNAMES" == "Y" ]] && ((TD_SKIP++)) && ((BQ_SKIP++))
+# Determine start line for DATA (tail -n +K uses 1-based indexing)
+# Base Start Line is 1 (Start at the beginning)
+TD_START=1
+BQ_START=1
+
+# If Header exists, data starts 1 line later
+if [[ "$HAS_HEADER" == "Y" ]]; then
+    ((TD_START++))
+    ((BQ_START++))
+fi
+
+# If Column Names exist (as a separate line), data starts another line later
+if [[ "$HAS_COLNAMES" == "Y" ]]; then
+    ((TD_START++))
+    ((BQ_START++))
+fi
 
 TD_LINES=$(wc -l < "$TD_PATH")
 BQ_LINES=$(wc -l < "$BQ_PATH")
+
 TD_TAIL=0
 BQ_TAIL=0
-[[ "$HAS_TRAILER" == "Y" ]] && ((TD_TAIL=1)) && ((BQ_TAIL=1))
+[[ "$HAS_TRAILER" == "Y" ]] && TD_TAIL=1 && BQ_TAIL=1
 
 TD_TRIM="$LOG_DIR/TD_TRIM.txt"
 BQ_TRIM="$LOG_DIR/BQ_TRIM.txt"
 
 # First: create trimmed versions
+# Uses tail -n +$START to correctly skip the calculated metadata lines
 if [[ $TD_TAIL -eq 1 ]]; then
-  head -n $((TD_LINES - TD_TAIL)) "$TD_PATH" | tail -n +$TD_SKIP > "$TD_TRIM"
+  head -n $((TD_LINES - TD_TAIL)) "$TD_PATH" | tail -n +$TD_START > "$TD_TRIM"
 else
-  tail -n +$TD_SKIP "$TD_PATH" > "$TD_TRIM"
+  tail -n +$TD_START "$TD_PATH" > "$TD_TRIM"
 fi
 
 if [[ $BQ_TAIL -eq 1 ]]; then
-  head -n $((BQ_LINES - BQ_TAIL)) "$BQ_PATH" | tail -n +$BQ_SKIP > "$BQ_TRIM"
+  head -n $((BQ_LINES - BQ_TAIL)) "$BQ_PATH" | tail -n +$BQ_START > "$BQ_TRIM"
 else
-  tail -n +$BQ_SKIP "$BQ_PATH" > "$BQ_TRIM"
+  tail -n +$BQ_START "$BQ_PATH" > "$BQ_TRIM"
 fi
 
 # SORT TRIMMED FILES FOR DETERMINISTIC ROW ALIGNMENT
@@ -347,19 +360,19 @@ fi
 passed_columns=()
 mismatched_columns=()
 
-if [[ $FAST_CHECKSUM_MATCHED -eq 0 && $td_col_count -eq $bq_col_count && $TD_ROWS -eq $BQ_ROWS ]]; then
+if [[ $FAST_CHECKSUM_MATCHED -eq 0 && $td_col_count -eq $bq_col_count ]]; then
 
   # Prepare temp files without headers
   TD_TEMP="${LOG_DIR}/TD_TEMP_DATA.txt"
   BQ_TEMP="${LOG_DIR}/BQ_TEMP_DATA.txt"
 
   if [[ ${#DELIM} -gt 1 ]]; then
-    tail -n +2 "$TD_TRIM" | sed "s|${DELIM}|	|g" > "$TD_TEMP"
-    tail -n +2 "$BQ_TRIM" | sed "s|${DELIM}|	|g" > "$BQ_TEMP"
+    cat "$TD_TRIM" | sed "s|${DELIM}|	|g" > "$TD_TEMP"
+    cat "$BQ_TRIM" | sed "s|${DELIM}|	|g" > "$BQ_TEMP"
     SPLIT_DELIM=$'\t'
   else
-    tail -n +2 "$TD_TRIM" > "$TD_TEMP"
-    tail -n +2 "$BQ_TRIM" > "$BQ_TEMP"
+    cat "$TD_TRIM" > "$TD_TEMP"
+    cat "$BQ_TRIM" > "$BQ_TEMP"
     SPLIT_DELIM="$DELIM"
   fi
 
@@ -371,27 +384,41 @@ awk -F"$SPLIT_DELIM" -v logdir="$LOG_DIR" -v job="$JOB" -v cnames="$colnames_csv
 BEGIN {
   n = split(cnames, colname, ",")
   for (i = 1; i <= n; i++) {
-    if (length(colname[i]) == 0) {
-      # Skip empty column name
-      continue
-    }
+    if (length(colname[i]) == 0) continue
     td_file[i] = sprintf("%s/%s_%s_mismatch_td.txt", logdir, job, colname[i])
     bq_file[i] = sprintf("%s/%s_%s_mismatch_bq.txt", logdir, job, colname[i])
   }
 }
 NR==FNR {
-  for (i = 1; i <= NF; i++) {
-    td_rows[FNR, i] = $i
-  }
+  # Load TD File
+  for (i = 1; i <= NF; i++) td_rows[FNR, i] = $i
+  max_td_rows = FNR
   next
 }
 {
-  row_num = FNR  # For BQ file
+  # Process BQ File
+  row_num = FNR
   for (i = 1; i <= NF; i++) {
-    if (!(i in td_file)) continue  # Skip if filename was not created
-    if ($i != td_rows[row_num, i]) {
-      print "Row " row_num+1 ": " td_rows[row_num, i] >> td_file[i]
-      print "Row " row_num+1 ": " $i >> bq_file[i]
+    if (!(i in td_file)) continue 
+
+    # If BQ has more rows than TD, compare against empty string
+    td_val = (row_num <= max_td_rows) ? td_rows[row_num, i] : ""
+
+    if ($i != td_val) {
+      print "Row " row_num ": " td_val >> td_file[i]
+      print "Row " row_num ": " $i >> bq_file[i]
+    }
+  }
+}
+END {
+  # If TD had more rows than BQ, mark the rest of TD as mismatches
+  if (max_td_rows > FNR) {
+    for (r = FNR + 1; r <= max_td_rows; r++) {
+      for (i = 1; i <= n; i++) {
+        if (length(colname[i]) == 0) continue
+        print "Row " r ": " td_rows[r, i] >> td_file[i]
+        print "Row " r ": " "" >> bq_file[i]
+      }
     }
   }
 }
@@ -711,6 +738,9 @@ sep        = os.environ["SPLIT_DELIM"]
 # --- Read files ---
 df_td = pd.read_csv(td_temp, sep=sep, header=None, names=colnames, dtype=str, keep_default_na=False)
 df_bq = pd.read_csv(bq_temp, sep=sep, header=None, names=colnames, dtype=str, keep_default_na=False)
+
+# --- ALIGNMENT FIX: Handle row count mismatch ---
+df_td, df_bq = df_td.align(df_bq, fill_value="")
 
 # --- Identify mismatches ---
 mask      = df_td.ne(df_bq)
